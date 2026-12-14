@@ -72,23 +72,6 @@ def es_combustible(detalle):
     return any(palabra in detalle_lower for palabra in PALABRAS_COMBUSTIBLE)
 
 
-# ---------- Proveedores que NO se desglosan por item ----------
-# Para estos se registra UNA sola fila usando los valores IMPRESOS de la
-# factura (sin calcular ni aplicar descuentos):
-#   - neto  = MONTO NETO + MONTO EXENTO
-#   - iva   = I.V.A. impreso (textual)
-#   - total = TOTAL impreso (textual)
-# En la columna Detalle se pone el item de mayor valor neto.
-# La comparacion normaliza el nombre (minusculas y sin espacios), asi que
-# "Luzparral S.A.", "LUZ PARRAL", etc. calzan igual. Agrega mas claves si
-# quieres el mismo trato para otro proveedor.
-PROVEEDORES_SIN_DESGLOSE = ["luzparral", "chilexpress", "entel"]
-
-def sin_desglose(proveedor):
-    prov = "".join((proveedor or "").lower().split())
-    return any(clave in prov for clave in PROVEEDORES_SIN_DESGLOSE)
-
-
 # ---------- Conexion a Google Sheets ----------
 # Nombre de la pestaña por mes (deben coincidir con los nombres en la planilla)
 MESES_ABREV = {
@@ -240,49 +223,6 @@ def corregir_iva_incluido(productos, neto_factura):
     return productos
 
 
-def prorratear_descuento(productos, descuento):
-    """
-    Proratea el descuento en partes iguales entre los productos.
-    Si un producto queda negativo, se excluye del prorrateo y se redistribuye
-    entre los restantes. Si solo queda uno, se aplica al de mayor valor.
-    """
-    if not descuento or descuento <= 0:
-        return productos
-
-    netos = [p.get("neto") or 0 for p in productos]
-    indices_activos = list(range(len(netos)))
-
-    while True:
-        if not indices_activos:
-            break
-        parte = descuento / len(indices_activos)
-        nuevos_netos = netos[:]
-        negativos = []
-
-        for i in indices_activos:
-            nuevos_netos[i] = redondear(netos[i] - parte)
-            if nuevos_netos[i] < 0:
-                negativos.append(i)
-
-        if not negativos:
-            # Todos quedaron positivos, aplicar
-            netos = nuevos_netos
-            break
-        elif len(negativos) == len(indices_activos):
-            # Todos quedan negativos: aplicar descuento solo al de mayor valor
-            i_max = max(indices_activos, key=lambda i: netos[i])
-            netos[i_max] = max(redondear(netos[i_max] - descuento), 0)
-            break
-        else:
-            # Excluir negativos y redistribuir
-            indices_activos = [i for i in indices_activos if i not in negativos]
-
-    for i, p in enumerate(productos):
-        p["neto"] = netos[i]
-
-    return productos
-
-
 # ---------- Escribir en Google Sheets ----------
 def primera_fila_libre(sheet):
     """
@@ -353,64 +293,52 @@ def agregar_filas(datos):
         fila_destino = max(proxima_fila[titulo], fila_sheet)
     proxima_fila[titulo] = fila_destino
 
-    # ===== Caso especial: proveedores sin desglose (ej. Luz Parral) =====
-    # Se usa UNA sola fila con los valores IMPRESOS de la factura:
+    # ===== Una sola fila por factura (sin desglose por item) =====
+    # Se usan los valores IMPRESOS en el resumen de la factura:
     #   neto  = MONTO NETO + MONTO EXENTO
-    #   iva   = I.V.A. impreso (textual)
-    #   total = TOTAL impreso (textual)
-    # No se calcula IVA ni se aplica descuento (ya viene reflejado en el neto).
-    if sin_desglose(proveedor_nombre):
-        monto_exento = datos.get("monto_exento") or 0
-        neto  = round((neto_factura or 0) + (monto_exento or 0))
-        iva   = round(datos.get("iva_factura") or 0)
-        total = round(total_factura or 0)
-        detalle = ""
-        if productos:
-            detalle_top = max(productos, key=lambda p: p.get("neto") or 0)
-            detalle = (detalle_top.get("detalle") or "").capitalize()
+    #   iva   = I.V.A. impreso (si no viene, neto afecto x 19%)
+    #   total = TOTAL impreso
+    # El descuento no se aplica aparte: ya viene reflejado en el neto impreso.
+    # En la columna Detalle va el item de mayor valor neto (el "mas caro").
+    monto_exento = datos.get("monto_exento") or 0
 
-        matriz = [[
-            datos.get("fecha_emision") or "",
-            numero_factura,
-            proveedor_nombre.title(),
-            neto,
-            iva,
-            "",        # impuesto especifico: no aplica
-            total,
-            "",        # item (vacio)
-            detalle,
-        ]]
-        tiene_multiples = False
-
-    # ===== Logica normal: una fila por producto =====
+    if neto_factura:
+        neto_afecto = neto_factura
     else:
-        productos = corregir_iva_incluido(productos, neto_factura)
-        productos = prorratear_descuento(productos, descuento)
+        # Respaldo si no se pudo leer el neto impreso: suma del detalle
+        # (corrigiendo IVA incluido) menos el descuento.
+        productos_tmp = corregir_iva_incluido([dict(p) for p in productos], neto_factura)
+        neto_afecto = sum(p.get("neto") or 0 for p in productos_tmp) - descuento
+    neto = round((neto_afecto or 0) + monto_exento)
 
-        if not productos:
-            return 0, (proveedor_nombre or "proveedor desconocido").title(), es_duplicada
+    iva_impreso = datos.get("iva_factura")
+    iva = round(iva_impreso) if iva_impreso is not None else round((neto_afecto or 0) * 0.19)
 
-        tiene_multiples = len(productos) > 1
-        matriz = []
-        for producto in productos:
-            neto = round(producto.get("neto") or 0)
-            iva  = round(neto * 0.19)
-            detalle = (producto.get("detalle") or "").capitalize()
-            impuesto_esp = max(total_factura - neto - iva, 0) if es_combustible(detalle) else 0
-            total = neto + iva + impuesto_esp
-            matriz.append([
-                datos.get("fecha_emision") or "",
-                numero_factura,
-                proveedor_nombre.title(),
-                neto,
-                iva,
-                impuesto_esp if impuesto_esp > 0 else "",
-                total,
-                "",
-                detalle,
-            ])
+    total_impreso = total_factura or (neto + iva)
 
-    # ----- Escribir todas las filas de la factura en UNA sola llamada -----
+    detalle = ""
+    if productos:
+        detalle_top = max(productos, key=lambda p: p.get("neto") or 0)
+        detalle = (detalle_top.get("detalle") or "").capitalize()
+
+    # Impuesto especifico: solo si algun item es combustible, igual que antes
+    hay_combustible = any(es_combustible(p.get("detalle")) for p in productos)
+    impuesto_esp = max(total_impreso - neto - iva, 0) if hay_combustible else 0
+    total = neto + iva + impuesto_esp if hay_combustible else total_impreso
+
+    matriz = [[
+        datos.get("fecha_emision") or "",
+        numero_factura,
+        proveedor_nombre.title(),
+        neto,
+        iva,
+        impuesto_esp if impuesto_esp > 0 else "",
+        total,
+        "",        # item (vacio, se llena a mano)
+        detalle,
+    ]]
+
+    # ----- Escribir la fila -----
     fila_inicio = fila_destino
     fila_fin    = fila_destino + len(matriz) - 1
     sheet.update(f"B{fila_inicio}:J{fila_fin}", matriz, value_input_option="USER_ENTERED")
@@ -418,14 +346,11 @@ def agregar_filas(datos):
     proxima_fila[titulo] = fila_fin + 1        # avanzar el contador de esta pestaña
     ultima_escritura_ts[titulo] = time.time()  # marcar la ultima escritura de esta pestaña
 
-    # ----- Colores -----
+    # ----- Color: solo rojo para duplicadas -----
     if es_duplicada:
         rojo = {"red": 0.918, "green": 0.298, "blue": 0.235}
         aplicar_color(sheet, filas_escritas, rojo, col_inicio=1, col_fin=10)
         print(f"DUPLICADA: Factura {numero_factura} ya existia en la planilla.")
-    elif tiene_multiples:
-        verde_claro = {"red": 0.714, "green": 0.843, "blue": 0.659}
-        aplicar_color(sheet, filas_escritas, verde_claro, col_inicio=1, col_fin=4)
 
     return len(matriz), (proveedor_nombre or "proveedor desconocido").title(), es_duplicada
 
