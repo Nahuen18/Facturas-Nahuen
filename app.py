@@ -244,6 +244,29 @@ def factura_duplicada(sheet, numero_factura):
     return str(numero_factura) in [str(v).strip() for v in columna_c]
 
 
+def formato_pesos(valor):
+    """Formatea un monto al estilo chileno: 70000 -> $70.000"""
+    return "$" + f"{round(valor or 0):,}".replace(",", ".")
+
+
+def poner_nota(sheet, fila, columna, texto):
+    """Pone una nota (la que aparece al pasar el mouse) en una celda.
+    columna: indice base 0 (B=1, E=4)."""
+    sheet.spreadsheet.batch_update({"requests": [{
+        "updateCells": {
+            "range": {
+                "sheetId": sheet.id,
+                "startRowIndex": fila - 1,
+                "endRowIndex": fila,
+                "startColumnIndex": columna,
+                "endColumnIndex": columna + 1,
+            },
+            "rows": [{"values": [{"note": texto}]}],
+            "fields": "note",
+        }
+    }]})
+
+
 def aplicar_color(sheet, filas, color, col_inicio=1, col_fin=10):
     """Aplica un color a un rango de columnas de las filas indicadas."""
     requests_body = []
@@ -345,6 +368,25 @@ def agregar_filas(datos):
     filas_escritas = list(range(fila_inicio, fila_fin + 1))
     proxima_fila[titulo] = fila_fin + 1        # avanzar el contador de esta pestaña
     ultima_escritura_ts[titulo] = time.time()  # marcar la ultima escritura de esta pestaña
+
+    # ----- Nota en la celda Neto con el detalle de items -----
+    # Solo si la factura tiene mas de un item. Los valores son los netos de
+    # cada linea tal como vienen en la factura (corrigiendo IVA incluido si
+    # corresponde). El descuento, si lo hay, se anota como linea aparte.
+    if len(productos) > 1:
+        items_nota = corregir_iva_incluido([dict(p) for p in productos], neto_factura)
+        lineas = [
+            f"{(p.get('detalle') or '').capitalize()}: {formato_pesos(p.get('neto'))}"
+            for p in items_nota
+        ]
+        suma_items = sum(round(p.get("neto") or 0) for p in items_nota)
+        lineas.append(f"Total: {formato_pesos(suma_items)}")
+        if descuento and descuento > 0:
+            lineas.append(f"Descuento: -{formato_pesos(descuento)}")
+        try:
+            poner_nota(sheet, fila_inicio, 4, "\n".join(lineas))   # columna E = Neto
+        except Exception as e:
+            print(f"No se pudo poner la nota en la factura {numero_factura}: {e}")
 
     # ----- Color: solo rojo para duplicadas -----
     if es_duplicada:
