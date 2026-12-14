@@ -288,6 +288,50 @@ def aplicar_color(sheet, filas, color, col_inicio=1, col_fin=10):
         sheet.spreadsheet.batch_update({"requests": requests_body})
 
 
+FORMATO_FECHA = {"type": "DATE", "pattern": "d/M/yyyy"}   # p.ej. 13/12/2026
+
+
+def formatear_fechas(sheet, fila_inicio, fila_fin):
+    """Deja la columna B (Fecha Emision) de esas filas con formato d/M/yyyy."""
+    sheet.spreadsheet.batch_update({"requests": [{
+        "repeatCell": {
+            "range": {
+                "sheetId": sheet.id,
+                "startRowIndex": fila_inicio - 1,
+                "endRowIndex": fila_fin,
+                "startColumnIndex": 1,
+                "endColumnIndex": 2,
+            },
+            "cell": {"userEnteredFormat": {"numberFormat": FORMATO_FECHA}},
+            "fields": "userEnteredFormat.numberFormat",
+        }
+    }]})
+
+
+def ordenar_por_fecha(sheet):
+    """
+    Ordena las filas de datos (desde la fila 3, columnas B-J) por Fecha
+    Emision, del dia 1 arriba al 30/31 abajo. El orden es estable: las filas
+    del mismo dia mantienen su orden relativo. Las notas y colores se mueven
+    junto con su fila.
+    """
+    ultima = len(sheet.col_values(2))
+    if ultima < 4:          # 0 o 1 fila de datos: nada que ordenar
+        return
+    sheet.spreadsheet.batch_update({"requests": [{
+        "sortRange": {
+            "range": {
+                "sheetId": sheet.id,
+                "startRowIndex": 2,        # fila 3
+                "endRowIndex": ultima,
+                "startColumnIndex": 1,     # columna B
+                "endColumnIndex": 10,      # hasta J inclusive
+            },
+            "sortSpecs": [{"dimensionIndex": 1, "sortOrder": "ASCENDING"}],
+        }
+    }]})
+
+
 def agregar_filas(datos):
     sheet = get_sheet(datos.get("fecha_emision"))
     titulo = sheet.title   # pestaña segun la fecha de la factura (p.ej. "Nov")
@@ -393,6 +437,16 @@ def agregar_filas(datos):
         rojo = {"red": 0.918, "green": 0.298, "blue": 0.235}
         aplicar_color(sheet, filas_escritas, rojo, col_inicio=1, col_fin=10)
         print(f"DUPLICADA: Factura {numero_factura} ya existia en la planilla.")
+
+    # ----- Formato de fecha y orden por dia (al final, porque mueve filas) -----
+    try:
+        formatear_fechas(sheet, fila_inicio, fila_fin)
+    except Exception as e:
+        print(f"No se pudo dar formato a la fecha de la factura {numero_factura}: {e}")
+    try:
+        ordenar_por_fecha(sheet)
+    except Exception as e:
+        print(f"No se pudo ordenar la pestaña {titulo}: {e}")
 
     return len(matriz), (proveedor_nombre or "proveedor desconocido").title(), es_duplicada
 
